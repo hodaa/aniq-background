@@ -1,36 +1,21 @@
+import {
+  CRON_EVENT,
+  CRON_JOB_ENDPOINT,
+  CRON_JOBS_BY_SCHEDULE,
+  HTTP_HEADER,
+  HTTP_METHOD,
+  MEDIA_TYPE,
+  WORKER_MESSAGE,
+  type CronJobName
+} from './constants';
+
 export interface Env {
   BACKEND_URL: string;
   CRON_SECRET: string;
 }
 
-type JobName =
-  | "paymob-reconciliation"
-  | "shipping-compensation"
-  | "expired-confirmation-release"
-  | "order-cancellation"
-  | "product-review"
-  | "expired-payment-reservations";
-
-const JOBS: Record<JobName, string> = {
-  "paymob-reconciliation": "/api/v1/internal/cron/paymob-reconciliation",
-  "shipping-compensation": "/api/v1/internal/cron/shipping-compensation",
-  "expired-confirmation-release": "/api/v1/internal/cron/expired-confirmation-release",
-  "order-cancellation": "/api/v1/internal/cron/order-cancellation",
-  "product-review": "/api/v1/internal/cron/product-review",
-  "expired-payment-reservations":"/api/v1/internal/cron/expired-payment-reservations"
-};
-
-function jobsForCron(cron: string): JobName[] {
-  switch (cron) {
-    case "*/5 * * * *":
-      return ["paymob-reconciliation", "shipping-compensation", "product-review", "expired-payment-reservations"];
-    case "*/15 * * * *":
-      return ["expired-confirmation-release"];
-    case "0 0 * * *":
-      return ["order-cancellation"];
-    default:
-      return [];
-  }
+function jobsForCron(cron: string): CronJobName[] {
+  return [...(CRON_JOBS_BY_SCHEDULE[cron] ?? [])];
 }
 
 function errorMessage(error: unknown): string {
@@ -42,30 +27,30 @@ function safeEndpoint(url: string): string {
   return `${parsed.origin}${parsed.pathname}`;
 }
 
-async function runJob(job: JobName, env: Env): Promise<void> {
-  const url = new URL(JOBS[job], env.BACKEND_URL).toString();
+async function runJob(job: CronJobName, env: Env): Promise<void> {
+  const url = new URL(CRON_JOB_ENDPOINT[job], env.BACKEND_URL).toString();
   const endpoint = safeEndpoint(url);
-  console.log(JSON.stringify({ event: "cron.job.started", job, endpoint }));
+  console.log(JSON.stringify({ event: CRON_EVENT.JOB_STARTED, job, endpoint }));
 
   let response: Response;
   try {
     response = await fetch(url, {
-      method: "GET",
+      method: HTTP_METHOD.GET,
       headers: {
-        Authorization: `Bearer ${env.CRON_SECRET}`,
-        Accept: "application/json"
+        [HTTP_HEADER.AUTHORIZATION]: `Bearer ${env.CRON_SECRET}`,
+        [HTTP_HEADER.ACCEPT]: MEDIA_TYPE.JSON
       }
     });
   } catch (error) {
     const message = errorMessage(error);
-    console.error(JSON.stringify({ event: "cron.job.network_error", job, endpoint, message }));
+    console.error(JSON.stringify({ event: CRON_EVENT.JOB_NETWORK_ERROR, job, endpoint, message }));
     throw new Error(`${job} network request failed: ${message}`);
   }
 
   if (!response.ok) {
     const responseBody = (await response.text()).slice(0, 500);
     console.error(JSON.stringify({
-      event: "cron.job.http_error",
+      event: CRON_EVENT.JOB_HTTP_ERROR,
       job,
       endpoint,
       status: response.status,
@@ -74,32 +59,23 @@ async function runJob(job: JobName, env: Env): Promise<void> {
     throw new Error(`${job} failed with HTTP ${response.status}`);
   }
 
-  console.log(JSON.stringify({ event: "cron.job.succeeded", job, endpoint, status: response.status }));
+  console.log(JSON.stringify({ event: CRON_EVENT.JOB_SUCCEEDED, job, endpoint, status: response.status }));
 }
 
-export default {
-  async scheduled(
-    controller: ScheduledController,
-    env: Env,
-    ctx: ExecutionContext,
-  ): Promise<void> {
+const worker: ExportedHandler<Env> = {
+  async scheduled(controller, env): Promise<void> {
     const jobs = jobsForCron(controller.cron);
-
     if (jobs.length === 0) {
       console.warn(`No jobs configured for cron expression: ${controller.cron}`);
       return;
     }
 
-    // Run selected jobs independently so one failure does not hide the others.
     const results = await Promise.allSettled(jobs.map((job) => runJob(job, env)));
-    const failures = results.filter(
-      (result): result is PromiseRejectedResult => result.status === "rejected",
-    );
-
+    const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
     for (const [index, result] of results.entries()) {
-      if (result.status === "rejected") {
+      if (result.status === 'rejected') {
         console.error(JSON.stringify({
-          event: "cron.job.failed",
+          event: CRON_EVENT.JOB_FAILED,
           job: jobs[index],
           message: errorMessage(result.reason)
         }));
@@ -107,16 +83,16 @@ export default {
     }
 
     if (failures.length > 0) {
-      // Throwing makes the scheduled invocation visible as failed in Workers logs.
       throw new Error(`${failures.length} of ${jobs.length} cron jobs failed`);
     }
   },
 
-  async fetch(request: Request): Promise<Response> {
-    if (request.method !== "GET") {
-      return new Response("Method Not Allowed", { status: 405 });
+  async fetch(request): Promise<Response> {
+    if (request.method !== HTTP_METHOD.GET) {
+      return new Response(WORKER_MESSAGE.METHOD_NOT_ALLOWED, { status: 405 });
     }
-
-    return new Response("ANIQ cron worker is running", { status: 200 });
-  },
+    return new Response(WORKER_MESSAGE.RUNNING, { status: 200 });
+  }
 };
+
+export { worker as default };
